@@ -1,0 +1,33 @@
+name: Build and check
+
+# Proves that a stranger who clones this repo can build it.
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build the app
+    # Forks and private copies only build when asked to.
+    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: swift --version
+
+      - name: Build and package
+        run: ./build.sh --dmg
+
+      - name: Keep the disk image
+        uses: actions/upload-artifact@v4
+        with:
+          name: Jot
+          path: build/Jot.dmg
