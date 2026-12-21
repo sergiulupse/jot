@@ -57,9 +57,14 @@ enum Tracker {
         ])
         output.alwaysCopiesSampleData = false
         reader.add(output)
+        // Ask from a hair AFTER the first frame begins. The reader hands over
+        // whichever frame is on screen at that instant, so a hair before
+        // would give the previous frame, and the whole track would lag by one.
+        // The same hair off the end keeps the frame after the drawing out.
+        let hair = 0.0005
         reader.timeRange = CMTimeRange(
-            start: CMTime(seconds: max(0, start - 0.001), preferredTimescale: 600_000),
-            end: CMTime(seconds: end, preferredTimescale: 600_000)
+            start: CMTime(seconds: max(0, start + hair), preferredTimescale: 600_000),
+            end: CMTime(seconds: max(start + 2 * hair, end - hair), preferredTimescale: 600_000)
         )
         guard reader.startReading() else {
             throw JotError.exportFailed(reader.error?.localizedDescription ?? "could not read the video.")
@@ -88,8 +93,9 @@ enum Tracker {
 
         while let buffer = output.copyNextSampleBuffer() {
             try Task.checkCancellation()
-            let time = CMSampleBufferGetPresentationTimeStamp(buffer).seconds
-            guard time >= start - 0.001, let pixels = CMSampleBufferGetImageBuffer(buffer) else { continue }
+            guard let pixels = CMSampleBufferGetImageBuffer(buffer) else { continue }
+            // The first frame is stamped with the hair above; it really is `start`.
+            let time = samples.isEmpty ? start : CMSampleBufferGetPresentationTimeStamp(buffer).seconds
 
             let request = VNTrackObjectRequest(detectedObjectObservation: observation)
             request.trackingLevel = .accurate

@@ -58,6 +58,7 @@ struct JotApp: App {
             }
             CommandMenu("Draw") {
                 Button("New Drawing") { Shared.editor.newDrawing() }
+                Button("Add Blank Page (B)") { Shared.editor.insertBlankPage() }
                 Button("Clear Drawings at Playhead") { Shared.editor.clearVisible() }
                     .keyboardShortcut(.delete, modifiers: [.command, .shift])
                 Divider()
@@ -76,6 +77,15 @@ struct JotApp: App {
                 Button("Split Selection into Separate Layers") { Shared.editor.splitSelection() }
                     .keyboardShortcut("g", modifiers: [.command, .option])
                 Divider()
+                Button("Move Layer Up") { Shared.editor.moveLayers(.up) }
+                    .keyboardShortcut("]")
+                Button("Move Layer Down") { Shared.editor.moveLayers(.down) }
+                    .keyboardShortcut("[")
+                Button("Move Layer to Top") { Shared.editor.moveLayers(.top) }
+                    .keyboardShortcut("]", modifiers: [.command, .option])
+                Button("Move Layer to Bottom") { Shared.editor.moveLayers(.bottom) }
+                    .keyboardShortcut("[", modifiers: [.command, .option])
+                Divider()
                 Button("Toggle Frame-by-Frame Mode") { Shared.editor.frameMode.toggle() }
                 Button("Toggle Onion Skin") { Shared.editor.onionSkin.toggle() }
             }
@@ -93,6 +103,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps: true)
     }
 
+    /// Tooltips come up almost at once instead of after the system's long
+    /// wait (milliseconds). Set before the first window, for this app only.
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        UserDefaults.standard.register(defaults: ["NSInitialToolTipDelay": 150])
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.activate(ignoringOtherApps: true)
         // Developer check: `Jot --selftest in.mp4 out.mp4` draws sample
@@ -104,6 +120,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let output = URL(fileURLWithPath: args[flag + 2])
             Task { @MainActor in await SelfTest.run(input: input, output: output) }
         }
+        if let flag = args.firstIndex(of: "--selftest-blank"), args.count > flag + 2 {
+            let video = URL(fileURLWithPath: args[flag + 1])
+            let output = URL(fileURLWithPath: args[flag + 2])
+            Task { @MainActor in await SelfTest.blankPages(video: video, output: output) }
+        }
+        if let flag = args.firstIndex(of: "--selftest-track"), args.count > flag + 1 {
+            let video = URL(fileURLWithPath: args[flag + 1])
+            Task { @MainActor in await SelfTest.trackWithHolds(video: video) }
+        }
+        if let flag = args.firstIndex(of: "--selftest-line"), args.count > flag + 1 {
+            let video = URL(fileURLWithPath: args[flag + 1])
+            Task { @MainActor in await SelfTest.lineTool(video: video) }
+        }
+        if args.contains("--selftest-order") { SelfTest.layerOrder() }
         if let flag = args.firstIndex(of: "--selftest-edits"), args.count > flag + 1 {
             let video = URL(fileURLWithPath: args[flag + 1])
             Task { @MainActor in await SelfTest.freezeEdits(video: video) }

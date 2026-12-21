@@ -46,7 +46,7 @@ final class OverlayCache: @unchecked Sendable {
     func overlay(at time: Double, size: CGSize) -> CIImage? {
         guard size.width.isFinite, size.height.isFinite,
               size.width >= 1, size.height >= 1 else { return nil }
-        let visible = project.drawings.filter { $0.isVisible(at: time) }
+        let visible = project.drawings(at: time)
         let note = burnNotes ? project.captionNote(at: time) : nil
         if visible.isEmpty && note == nil { return nil }
 
@@ -168,7 +168,8 @@ enum Exporter {
         }
 
         for hold in edit.pauses {
-            let frameTime = CMTime(seconds: hold.source, preferredTimescale: scale)
+            // (Sound can run past the last picture; the picture's end counts.)
+            let frameTime = min(CMTime(seconds: hold.source, preferredTimescale: scale), total)
             guard frameTime >= cursor, frameTime <= total else { continue }
             // On the very last frame there may be a hair less than one frame
             // of footage left; step back so a whole frame can be copied.
@@ -241,7 +242,9 @@ enum Exporter {
         let composition = AVMutableVideoComposition(asset: output) { request in
             let extent = CGRect(origin: .zero, size: request.renderSize)
             let time = map.timeline(at: request.compositionTime.seconds)
-            let source = request.sourceImage.cropped(to: extent)
+            let source = project.blankPage(at: time) != nil
+                ? CIImage(color: .white).cropped(to: extent)
+                : request.sourceImage.cropped(to: extent)
             if let overlay = cache.overlay(at: time, size: extent.size) {
                 let placed = overlay.transformed(
                     by: CGAffineTransform(translationX: extent.minX, y: extent.minY)
@@ -343,7 +346,7 @@ enum Exporter {
         let (frame, _) = try await generator.image(at: CMTime(seconds: pictureTime, preferredTimescale: 600_000))
 
         let size = CGSize(width: frame.width, height: frame.height)
-        let visible = project.drawings.filter { $0.isVisible(at: time) }
+        let visible = project.drawings(at: time)
         let note = burnNotes ? project.captionNote(at: time) : nil
 
         guard let overlay = Renderer.makeImage(size: size, draw: { ctx in
@@ -364,7 +367,12 @@ enum Exporter {
               )
         else { throw JotError.cannotRender }
         let rect = CGRect(origin: .zero, size: size)
-        ctx.draw(frame, in: rect)
+        if project.blankPage(at: time) != nil {
+            ctx.setFillColor(.white)
+            ctx.fill(rect)
+        } else {
+            ctx.draw(frame, in: rect)
+        }
         ctx.draw(overlay, in: rect)
         guard let merged = ctx.makeImage(),
               let destination = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil)

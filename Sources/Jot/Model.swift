@@ -68,7 +68,7 @@ struct RGBA: Codable, Hashable {
 /// What the pointer does on the video. Each tool has an SF Symbol for the
 /// palette and a single-letter shortcut.
 enum Tool: String, CaseIterable, Identifiable {
-    case select, pen, highlighter, arrow, rectangle, ellipse, text, eraser
+    case select, pen, highlighter, line, arrow, rectangle, ellipse, text, eraser
 
     var id: String { rawValue }
 
@@ -77,6 +77,7 @@ enum Tool: String, CaseIterable, Identifiable {
         case .select: "cursorarrow"
         case .pen: "pencil.tip"
         case .highlighter: "highlighter"
+        case .line: "line.diagonal"
         case .arrow: "arrow.up.right"
         case .rectangle: "rectangle"
         case .ellipse: "circle"
@@ -90,6 +91,7 @@ enum Tool: String, CaseIterable, Identifiable {
         case .select: "Select, move, rotate, scale"
         case .pen: "Pen"
         case .highlighter: "Highlighter"
+        case .line: "Line: click where it starts, click where it ends"
         case .arrow: "Arrow"
         case .rectangle: "Box"
         case .ellipse: "Ellipse"
@@ -104,6 +106,7 @@ enum Tool: String, CaseIterable, Identifiable {
         case .select: "v"
         case .pen: "p"
         case .highlighter: "h"
+        case .line: "i"
         case .arrow: "a"
         case .rectangle: "r"
         case .ellipse: "o"
@@ -118,6 +121,7 @@ enum Tool: String, CaseIterable, Identifiable {
         case .select: nil
         case .pen: .pen
         case .highlighter: .highlighter
+        case .line: .line
         case .arrow: .arrow
         case .rectangle: .rectangle
         case .ellipse: .ellipse
@@ -140,7 +144,10 @@ struct StrokePoint: Codable, Hashable {
 /// A single thing drawn on the frame.
 struct Mark: Codable, Identifiable, Hashable {
     enum Kind: String, Codable {
-        case pen, highlighter, arrow, rectangle, ellipse, text
+        case pen, highlighter, line, arrow, rectangle, ellipse, text
+
+        /// Two ends and an optional bend: a line is an arrow without a head.
+        var isStraight: Bool { self == .line || self == .arrow }
     }
 
     var id = UUID()
@@ -149,7 +156,7 @@ struct Mark: Codable, Identifiable, Hashable {
     /// Line width as a fraction of video height. Text size is derived from it.
     var width: Double
     /// Pen and highlighter: the whole path.
-    /// Arrow, box, ellipse: exactly two points, start and end of the drag.
+    /// Line, arrow, box, ellipse: exactly two points, start and end of the drag.
     /// Text: one point, the top-left corner of the text.
     var points: [StrokePoint]
     var text: String? = nil
@@ -160,7 +167,7 @@ struct Mark: Codable, Identifiable, Hashable {
     /// Text only: the rounded box behind the words. Its alpha is the
     /// opacity slider. nil or alpha 0: no box, just the dark outline.
     var background: RGBA? = nil
-    /// Arrows only: the pull that bends the arrow into a curve.
+    /// Lines and arrows only: the pull that bends them into a curve.
     /// nil is straight. Stored as the control point of a quadratic curve, but
     /// edited through the round dot that sits ON the curve (`bendPoint`).
     var control: StrokePoint? = nil
@@ -171,7 +178,7 @@ extension Mark {
     /// quadratic curve is ¼ start + ½ control + ¼ end. This is where the
     /// round bend dot sits.
     var bendPoint: CGPoint? {
-        guard kind == .arrow, let a = points.first, let b = points.last else { return nil }
+        guard kind.isStraight, let a = points.first, let b = points.last else { return nil }
         guard let c = control else { return CGPoint(x: (a.x + b.x) / 2, y: (a.y + b.y) / 2) }
         return CGPoint(x: 0.25 * a.x + 0.5 * c.x + 0.25 * b.x,
                        y: 0.25 * a.y + 0.5 * c.y + 0.25 * b.y)
@@ -181,7 +188,7 @@ extension Mark {
     /// the frame). Dragged back to within `straighten` of the straight line,
     /// it snaps straight again.
     mutating func bend(through point: CGPoint, straighten: Double) {
-        guard kind == .arrow, let a = points.first, let b = points.last else { return }
+        guard kind.isStraight, let a = points.first, let b = points.last else { return }
         let mid = CGPoint(x: (a.x + b.x) / 2, y: (a.y + b.y) / 2)
         if hypot(point.x - mid.x, point.y - mid.y) < straighten {
             control = nil
@@ -364,6 +371,14 @@ struct Note: Codable, Identifiable, Hashable {
 
     var isFreeze: Bool { freeze == true }
 
+    /// BLANK PAGE: a freeze that shows an empty white page instead of the
+    /// video, to draw on. It has no words. Being a freeze, it inserts its
+    /// own time and everything after it keeps its footage. Optional so older
+    /// files still open.
+    var blank: Bool? = nil
+
+    var isBlank: Bool { blank == true }
+
     /// How long the note stays up (for a freeze: how long the frame holds).
     var length: Double { (end ?? start + JotProject.captionHold) - start }
 }
@@ -392,12 +407,34 @@ struct JotProject: Codable {
     /// the most recent one wins, so a new remark replaces an older one.
     /// Freeze notes show like any other note, over their own bar.
     func captionNote(at time: Double) -> Note? {
-        notes
+        let page = blankPage(at: time)
+        return notes
             .filter { note in
+                guard !note.isBlank, page.map({ note.start >= $0.start - Timing.epsilon }) ?? true else { return false }
                 let end = note.end ?? note.start + JotProject.captionHold
                 return time >= note.start - Timing.epsilon && time < end - Timing.epsilon
             }
             .max(by: { $0.start < $1.start })
+    }
+
+    /// The notes with words, without the blank pages.
+    var writtenNotes: [Note] { notes.filter { !$0.isBlank } }
+
+    /// The blank page on screen at a moment, if any.
+    func blankPage(at time: Double) -> Note? {
+        notes.first {
+            $0.isBlank && time >= $0.start - Timing.epsilon && time < $0.start + $0.length - Timing.epsilon
+        }
+    }
+
+    /// The top-level layers on screen at a moment. A blank page starts
+    /// clean: a layer already running on the video before it steps aside
+    /// for the page and comes back after.
+    func drawings(at time: Double) -> [Drawing] {
+        let page = blankPage(at: time)
+        return drawings.filter { d in
+            d.isVisible(at: time) && (page.map { d.start >= $0.start - Timing.epsilon } ?? true)
+        }
     }
 
     /// Every frame hold, in time order: (the frame it holds, where its bar
@@ -516,6 +553,15 @@ struct EditMap: Sendable {
             offset = p.offsetBefore + p.length
         }
         return s + offset
+    }
+
+    /// Every timeline moment that shows footage moment `s`: a single instant,
+    /// or, when holds freeze that frame, from the first hold's start to where
+    /// the footage carries on after the last one.
+    func shown(_ s: Double) -> ClosedRange<Double> {
+        let first = edit(at: s)
+        let last = pauses.last { abs($0.source - s) <= Timing.epsilon }?.end ?? first
+        return first...max(first, last)
     }
 
     // MARK: Keeping annotations on their footage

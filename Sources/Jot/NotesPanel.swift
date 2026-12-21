@@ -80,7 +80,7 @@ struct NotesList: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
                 Text("Notes").font(.headline)
-                Text("\(editor.project.notes.count)")
+                Text("\(editor.project.writtenNotes.count)")
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(Theme.secondary)
                 Spacer()
@@ -91,13 +91,13 @@ struct NotesList: View {
                 }
                 .buttonStyle(.borderless)
                 .help("Copy all notes as text (⌥⌘C)")
-                .disabled(editor.project.notes.isEmpty)
+                .disabled(editor.project.writtenNotes.isEmpty)
             }
             .padding(14)
 
             Divider().overlay(Theme.stroke)
 
-            if editor.project.notes.isEmpty {
+            if editor.project.writtenNotes.isEmpty {
                 VStack(spacing: 8) {
                     Image(systemName: "text.bubble")
                         .font(.system(size: 26))
@@ -113,7 +113,7 @@ struct NotesList: View {
                 ScrollViewReader { proxy in
                     ScrollView {
                         LazyVStack(spacing: 6) {
-                            ForEach(editor.project.notes) { note in
+                            ForEach(editor.project.writtenNotes) { note in
                                 row(note).id(note.id)
                             }
                         }
@@ -124,7 +124,7 @@ struct NotesList: View {
                     }
                     // A double-click on a note's blue bar on the timeline.
                     .onChange(of: editor.noteToEdit) { _, id in
-                        guard let id, let note = editor.project.notes.first(where: { $0.id == id }) else { return }
+                        guard let id, let note = editor.project.writtenNotes.first(where: { $0.id == id }) else { return }
                         editor.noteToEdit = nil
                         withAnimation { proxy.scrollTo(id, anchor: .center) }
                         beginEditing(note)

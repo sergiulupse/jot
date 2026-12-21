@@ -15,6 +15,307 @@ import AppKit
 import Foundation
 
 enum SelfTest {
+    /// `Jot --selftest-blank video.mp4 out.mp4` (a clip of 4 s or more):
+    /// blank pages in the middle and after the end, drawings on and around
+    /// them, stretching, deleting, playing to the end, and the export.
+    @MainActor
+    static func blankPages(video: URL, output: URL) async {
+        let editor = Shared.editor
+        let player = Shared.player
+        await editor.open(url: video)
+        var ok = true
+        func check(_ what: String, _ good: Bool) {
+            ok = ok && good
+            print("SELFTEST blank \(good ? "ok   " : "WRONG") \(what)")
+        }
+        func near(_ a: Double, _ b: Double) -> Bool { abs(a - b) < 1e-4 }
+        let length = player.duration
+        let mark = Mark(kind: .rectangle, color: RGBA.palette[0], width: 0.03,
+                        points: [StrokePoint(x: 0.3, y: 0.3), StrokePoint(x: 0.7, y: 0.7)])
+        player.seek(to: 2)
+        let at = player.frameStart(player.currentFrame)
+        var across = Drawing(start: 1, end: 3); across.marks = [mark]
+        var onFrame = Drawing(start: at, end: at + 1); onFrame.marks = [mark]
+        editor.project.drawings = [across, onFrame]
+        editor.project.notes = []
+        let clean = editor.project
+        func layer(_ id: UUID) -> Drawing { editor.project.drawings.first { $0.id == id }! }
+
+        editor.insertBlankPage()
+        let id = editor.selectedNoteID!
+        func page() -> Note { editor.project.notes.first { $0.id == id }! }
+        check("a page adds its 3 s", near(player.duration, length + 3) && near(page().start, at))
+        check("the playhead is on the page", editor.project.blankPage(at: player.time)?.id == id)
+        check("the page starts empty", editor.project.drawings(at: player.time).isEmpty)
+        check("a drawing on that frame stays with the video", near(layer(onFrame.id).start, at + 3) && near(layer(onFrame.id).end, at + 4))
+        check("a drawing across it comes back after", editor.project.drawings(at: at + 3.1).count == 2)
+
+        editor.selectedDrawingID = nil
+        editor.commit(mark: Mark(kind: .arrow, color: mark.color, width: 0.02, points: mark.points), at: player.time)
+        let mine = editor.selectedDrawingID!
+        check("a drawing on the page fills the page", near(layer(mine).start, at) && near(layer(mine).end, at + 3))
+        editor.addNote(text: "words on the page", freeze: true)
+        check("a note on the page adds no time", near(player.duration, length + 3) && editor.project.writtenNotes.count == 1)
+        editor.noteDragBase = editor.project
+        for step in 1...10 { editor.setNoteTiming(id: id, start: at, end: at + 3 + Double(step) * 0.2) }
+        editor.noteDragBase = nil
+        check("stretching the page stretches its drawing", near(layer(mine).end, at + 5) && near(player.duration, length + 5))
+        check("and moves the video's drawings along", near(layer(onFrame.id).start, at + 5))
+        editor.noteDragBase = editor.project
+        editor.setNoteTiming(id: id, start: 0.5, end: 5.5)
+        editor.noteDragBase = nil
+        check("moving the page takes its drawing along", near(layer(mine).start, 0.5) && near(layer(onFrame.id).start, at + 5))
+        editor.undo(); editor.undo()
+
+        editor.project = clean
+        player.seek(toFrame: player.lastFrame)
+        editor.insertBlankPage()
+        check("on the last frame it goes after the end", near(page2(editor).start, length) && near(player.duration, length + 3))
+        editor.commit(mark: mark, at: player.time)
+        player.seek(to: length - 0.3)
+        player.play()
+        try? await Task.sleep(nanoseconds: 1_300_000_000)
+        check("playback runs on into it", player.isPlaying && player.time > length + 0.5 && player.time < length + 1.6)
+        player.pause()
+        player.seek(to: player.duration - 0.3)
+        player.play()
+        try? await Task.sleep(nanoseconds: 700_000_000)
+        check("and stops at its end, still on the page",
+              !player.isPlaying && editor.project.blankPage(at: player.time) != nil)
+
+        player.seek(to: 1)
+        editor.insertBlankPage()
+        editor.commit(mark: mark, at: player.time)
+        let both = editor.project
+        editor.deleteNote(editor.selectedNoteID!)
+        check("deleting a page keeps its drawing and removes its time",
+              editor.project.drawings.count == both.drawings.count && near(player.duration, length + 3))
+        let landed = editor.project.drawings.last!
+        check("the drawing lands on the video where the page stood, same length",
+              near(landed.start, 1) && near(landed.end, 4) && landed.heldBy == nil
+              && editor.project.drawings(at: 1.5).contains { $0.id == landed.id })
+        let last = editor.project.notes.first { $0.isBlank }!
+        let onLast = editor.project.drawings.first { near($0.start, last.start) }!.id
+        editor.deleteNote(last.id)
+        check("from a page after the end it slides back into view",
+              near(player.duration, length) && near(layer(onLast).start, length - 3) && near(layer(onLast).end, length))
+        editor.undo()
+        editor.undo()
+        check("undo brings both back", editor.project.drawings.count == both.drawings.count && near(player.duration, length + 6))
+        do {
+            try await Exporter.exportVideo(asset: player.asset!, project: editor.project, burnNotes: true, to: output,
+                                           register: { _ in }, progress: { _ in })
+            try await Exporter.exportFrame(asset: player.asset!, time: player.duration - 0.02, project: editor.project,
+                                           burnNotes: true, to: output.deletingPathExtension().appendingPathExtension("png"))
+        } catch { check("export: \(error.localizedDescription)", false) }
+        print(ok ? "SELFTEST blank OK" : "SELFTEST blank FAIL")
+        exit(ok ? 0 : 1)
+    }
+
+    @MainActor private static func page2(_ editor: Editor) -> Note {
+        editor.project.notes.first { $0.id == editor.selectedNoteID }!
+    }
+
+    /// `Jot --selftest-track clip.mp4`: follows a box that slides right at
+    /// exactly 120 pixels a second, with freezes and a blank page before,
+    /// across and under the start of the tracked stretch. On every frame the
+    /// drawing must sit where the box is. Never saves. Make the clip with:
+    ///
+    ///   ffmpeg -f lavfi -i "color=0x506070:s=1280x720:r=30:d=6" \
+    ///     -f lavfi -i "testsrc2=s=160x160:r=30:d=6,select=eq(n\,0),loop=-1:1:0,setpts=N/30/TB" \
+    ///     -filter_complex "[0][1]overlay=x=100+120*t:y=280:shortest=1" \
+    ///     -c:v libx264 -crf 12 -pix_fmt yuv420p clip.mp4
+    @MainActor
+    static func trackWithHolds(video: URL) async {
+        let editor = Shared.editor
+        let player = Shared.player
+        await editor.open(url: video)
+        let size = player.videoSize
+        let speed = 120.0
+        var ok = true
+
+        /// Puts the holds in (footage seconds), draws a box round the object
+        /// where the playhead lands, tracks it, and measures every frame.
+        func run(_ what: String, holds: [(at: Double, page: Bool)], from start: Double, to end: Double) async {
+            editor.project.drawings = []
+            editor.project.notes = []
+            for hold in holds {
+                player.seek(to: player.map.edit(at: hold.at))
+                if hold.page { editor.insertBlankPage() } else { editor.addNote(text: "hold", freeze: true) }
+            }
+            let begin = player.snap(start), stop = player.snap(end)
+            let x = 100 + speed * player.map.source(at: begin)
+            var layer = Drawing(start: begin, end: stop)
+            layer.marks = [Mark(kind: .rectangle, color: RGBA.palette[0], width: 0.004,
+                                points: [StrokePoint(x: x / size.width, y: 280 / size.height),
+                                         StrokePoint(x: (x + 160) / size.width, y: 440 / size.height)])]
+            editor.project.drawings = [layer]
+            editor.selectedDrawingID = layer.id
+            player.seek(to: begin)
+            editor.trackSelected()
+            while editor.isExporting { try? await Task.sleep(nanoseconds: 20_000_000) }
+
+            let tracked = editor.project.drawings[0]
+            var worst = 0.0, worstAt = begin
+            for f in player.frameIndex(at: begin)..<player.frameIndex(at: stop) {
+                let t = player.frameStart(f)
+                let expected = speed * (player.map.source(at: t) - player.map.source(at: begin))
+                let miss = abs(tracked.motion(at: t).dx * size.width - expected)
+                if miss > worst { worst = miss; worstAt = t }
+            }
+            let stray = tracked.keys.filter { $0.time < begin - 1e-4 || $0.time > stop + 1e-4 }.count
+            let doubled = zip(tracked.keys, tracked.keys.dropFirst()).filter { $1.time - $0.time < 1e-4 }.count
+            // One frame late would be 4 px, so 3.5 catches it.
+            // During a hold the picture stands still, so the drawing must too.
+            var creep = 0.0
+            for p in player.map.pauses where p.end > begin && p.start < stop {
+                let a = tracked.motion(at: max(p.start, begin)).dx, b = tracked.motion(at: min(p.end, stop) - 0.001).dx
+                creep = max(creep, abs(a - b) * size.width)
+            }
+            let good = tracked.keys.count > 10 && worst < 3.5 && creep < 0.5 && stray == 0 && doubled == 0
+            ok = ok && good
+            print("SELFTEST track \(good ? "ok   " : "WRONG") \(what): \(tracked.keys.count) keys, "
+                  + String(format: "worst miss %.1f px at %.2f s, creep in a hold %.1f px, ", worst, worstAt, creep)
+                  + "\(stray) keys outside, \(doubled) doubled" + (editor.alertMessage.map { " [\($0)]" } ?? ""))
+            editor.alertMessage = nil
+        }
+
+        await run("no holds", holds: [], from: 1, to: 4)
+        await run("after a freeze", holds: [(0.5, false)], from: 4.5, to: 7)
+        await run("after a blank page", holds: [(0.5, true)], from: 4.5, to: 7)
+        await run("across a freeze", holds: [(2, false)], from: 1, to: 7)
+        await run("across a blank page", holds: [(2, true)], from: 1, to: 7)
+        await run("starting right where a freeze ends", holds: [(1, false)], from: 4, to: 6)
+        await run("starting in the middle of a freeze", holds: [(1, false)], from: 2.5, to: 6)
+        await run("across back-to-back freezes", holds: [(2, false), (2, false)], from: 1, to: 10)
+        await run("ending in the middle of a freeze", holds: [(3, false)], from: 1, to: 4.5)
+        print(ok ? "SELFTEST track OK" : "SELFTEST track FAIL")
+        exit(ok ? 0 : 1)
+    }
+
+    /// `Jot --selftest-line video.mp4`: the line tool with real mouse events
+    /// on a canvas of its own: click, move, click; a drag; Shift; giving up;
+    /// and picking the finished line up again by an end. Never saves.
+    @MainActor
+    static func lineTool(video: URL) async {
+        let editor = Shared.editor
+        await editor.open(url: video)
+        editor.project.drawings = []
+        editor.project.notes = []
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 360),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        let canvas = CanvasNSView(frame: NSRect(x: 0, y: 0, width: 640, height: 360))
+        canvas.editor = editor
+        canvas.player = Shared.player
+        window.contentView = canvas
+        var ok = true
+        func check(_ what: String, _ good: Bool) {
+            ok = ok && good
+            print("SELFTEST line \(good ? "ok   " : "WRONG") \(what)")
+        }
+        /// One mouse event at a spot given in fractions of the picture.
+        func send(_ type: NSEvent.EventType, _ x: Double, _ y: Double, shift: Bool = false) {
+            let r = canvas.videoRect
+            let p = canvas.convert(CGPoint(x: r.minX + x * r.width, y: r.minY + y * r.height), to: nil)
+            let event = NSEvent.mouseEvent(with: type, location: p, modifierFlags: shift ? .shift : [], timestamp: 0,
+                                           windowNumber: window.windowNumber, context: nil, eventNumber: 0,
+                                           clickCount: 1, pressure: 1)!
+            switch type {
+            case .leftMouseDown: canvas.mouseDown(with: event)
+            case .leftMouseDragged: canvas.mouseDragged(with: event)
+            case .leftMouseUp: canvas.mouseUp(with: event)
+            default: canvas.mouseMoved(with: event)
+            }
+        }
+        func click(_ x: Double, _ y: Double, shift: Bool = false) {
+            send(.leftMouseDown, x, y, shift: shift)
+            send(.leftMouseUp, x, y, shift: shift)
+        }
+        func ends(_ i: Int) -> [Double] {
+            editor.project.drawings.indices.contains(i)
+                ? editor.project.drawings[i].marks[0].points.flatMap { [$0.x, $0.y] } : []
+        }
+        func at(_ i: Int, _ expected: [Double]) -> Bool {
+            ends(i).count == 4 && zip(ends(i), expected).allSatisfy { abs($0 - $1) < 0.005 }
+        }
+        var layers: Int { editor.project.drawings.count }
+
+        editor.tool = .line
+        click(0.2, 0.3)
+        check("one click draws nothing yet", layers == 0 && editor.lineStarted)
+        send(.mouseMoved, 0.5, 0.9)
+        send(.mouseMoved, 0.7, 0.6)
+        check("moving draws nothing yet", layers == 0)
+        click(0.8, 0.5)
+        check("the second click makes one straight line between the clicks",
+              layers == 1 && at(0, [0.2, 0.3, 0.8, 0.5]) && !editor.lineStarted
+              && editor.project.drawings[0].marks[0].kind == .line)
+        send(.mouseMoved, 0.1, 0.1)
+        check("then the pointer is free again", layers == 1 && at(0, [0.2, 0.3, 0.8, 0.5]))
+        click(0.1, 0.1); click(0.4, 0.1)
+        send(.leftMouseDown, 0.1, 0.1); send(.leftMouseUp, 0.1, 0.1)
+        send(.leftMouseDown, 0.4, 0.1); send(.mouseMoved, 0.9, 0.9); send(.leftMouseUp, 0.4, 0.1)
+        check("a stray move during the click does not pull the end away", layers == 3 && at(2, [0.1, 0.1, 0.4, 0.1]))
+        editor.undo()
+        check("the next line is a layer of its own", layers == 2 && at(1, [0.1, 0.1, 0.4, 0.1]))
+        send(.leftMouseDown, 0.1, 0.8); send(.leftMouseDragged, 0.5, 0.9); send(.leftMouseUp, 0.5, 0.9)
+        check("press, drag and let go works too", layers == 3 && at(2, [0.1, 0.8, 0.5, 0.9]))
+        click(0.1, 0.5); click(0.5, 0.52, shift: true)
+        check("Shift keeps it level", layers == 4 && abs(ends(3)[1] - ends(3)[3]) < 0.0001)
+        click(0.3, 0.3); click(0.3, 0.3)
+        check("a double click keeps waiting for the real end", layers == 4 && editor.lineStarted)
+        editor.performUndo(); canvas.dropLineIfCancelled()
+        check("undo takes back only the first click", layers == 4 && !editor.lineStarted)
+        click(0.3, 0.3); editor.tool = .select; canvas.dropLineIfCancelled()
+        check("another tool drops the unfinished line", layers == 4 && !editor.lineStarted)
+        editor.selection = [editor.project.drawings[0].id]
+        send(.leftMouseDown, 0.8, 0.5); send(.leftMouseDragged, 0.9, 0.7); send(.leftMouseUp, 0.9, 0.7)
+        check("the select tool drags an end", at(0, [0.2, 0.3, 0.9, 0.7]))
+        let size = CGSize(width: 640, height: 360)
+        check("clicking on the line finds it", editor.drawingAt(CGPoint(x: 0.55 * 640, y: 0.5 * 360), size: size, time: Shared.player.time)
+              == editor.project.drawings[0].id)
+        let saved = try? JSONDecoder().decode(JotProject.self, from: JSONEncoder().encode(editor.project))
+        check("it survives saving", saved?.drawings.first?.marks.first?.kind == .line)
+        editor.project.drawings = []
+        print(ok ? "SELFTEST line OK" : "SELFTEST line FAIL")
+        exit(ok ? 0 : 1)
+    }
+
+    /// `Jot --selftest-order`: moves layers up and down the stack, alone,
+    /// together and inside a group. Needs no video and saves nothing.
+    static func layerOrder() {
+        let l = (0..<4).map { _ in Drawing(start: 0, end: 1) }
+        var group = Drawing(start: 0, end: 1)
+        group.children = [Drawing(start: 0, end: 1), Drawing(start: 0, end: 1)]
+        let kids = group.children!.map(\.id)
+        let editor = Shared.editor
+        var ok = true
+        func check(_ what: String, _ select: [Int], _ move: LayerMove, _ expected: [Int]) {
+            editor.project.drawings = l
+            editor.selection = Set(select.map { l[$0].id })
+            editor.moveLayers(move)
+            let got = editor.project.drawings.map { d in l.firstIndex { $0.id == d.id }! }
+            ok = ok && got == expected
+            print("SELFTEST order \(got == expected ? "ok   " : "WRONG") \(what): \(got)")
+        }
+        check("one up", [1], .up, [0, 2, 1, 3])
+        check("one down", [1], .down, [1, 0, 2, 3])
+        check("top one up stays", [3], .up, [0, 1, 2, 3])
+        check("two together up", [0, 1], .up, [2, 0, 1, 3])
+        check("two together at the top stay", [2, 3], .up, [0, 1, 2, 3])
+        check("two apart down", [1, 3], .down, [1, 0, 3, 2])
+        check("to top", [0, 2], .top, [1, 3, 0, 2])
+        check("to bottom", [3], .bottom, [3, 0, 1, 2])
+        editor.undo()
+        ok = ok && editor.project.drawings.map(\.id) == l.map(\.id)
+        editor.project.drawings = [l[0], group]
+        editor.moveLayers(.up, from: kids[0])
+        ok = ok && editor.project.drawings.map(\.id) == [l[0].id, group.id]
+            && editor.project.drawings[1].children!.map(\.id) == [kids[1], kids[0]]
+        print(ok ? "SELFTEST order OK" : "SELFTEST order FAIL")
+        exit(ok ? 0 : 1)
+    }
+
     /// `Jot --selftest-edits video.mp4` (a clip of 4 s or more): a new freeze
     /// must leave later drawings and notes on their footage; dragging a
     /// freeze over a drawing and back must change nothing; an edit made just

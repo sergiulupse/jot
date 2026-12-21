@@ -193,7 +193,7 @@ final class PlayerModel: ObservableObject {
     private func rebuildTimeline(reseek: Bool = true) {
         map = EditMap(holds: freezes)
         duration = sourceDuration + map.total
-        frameTimes = Self.timelineFrames(source: sourceFrameTimes, map: map, step: sourceFrameDuration)
+        frameTimes = Self.timelineFrames(source: sourceFrameTimes, map: map, step: sourceFrameDuration, end: sourceDuration)
         updateFrozenNote()
         guard reseek, player.currentItem != nil else { return }
         let wasPlaying = isPlaying
@@ -205,7 +205,7 @@ final class PlayerModel: ObservableObject {
     /// The timeline's frames: footage frames moved later by the holds before
     /// them, and inside each hold one held frame per footage frame length
     /// (the same steady rate the export writes).
-    private static func timelineFrames(source: [Double], map: EditMap, step: Double) -> [Double] {
+    private static func timelineFrames(source: [Double], map: EditMap, step: Double, end: Double) -> [Double] {
         guard !map.pauses.isEmpty else { return source }
         var out: [Double] = []
         out.reserveCapacity(source.count + Int(map.total / max(step, 0.001)) + map.pauses.count)
@@ -224,8 +224,9 @@ final class PlayerModel: ObservableObject {
                 if out.last.map({ t > $0 + Timing.epsilon }) ?? true { out.append(t) }
             }
             offset = hold.offsetBefore + hold.length
-            // The footage resumes on the frozen frame itself.
-            if out.last.map({ hold.end > $0 + Timing.epsilon }) ?? true { out.append(hold.end) }
+            // The footage resumes on the frozen frame itself (unless this hold
+            // comes after the last frame: then there is nothing to resume).
+            if hold.source < end - Timing.epsilon, out.last.map({ hold.end > $0 + Timing.epsilon }) ?? true { out.append(hold.end) }
             while i < source.count, source[i] <= hold.source + Timing.epsilon { i += 1 }
         }
         while i < source.count {
@@ -401,8 +402,12 @@ final class PlayerModel: ObservableObject {
             if now >= hold.end - 1e-6 {
                 self.stopHoldTimer()
                 self.holdsPassed = index + 1
-                self.time = hold.end
-                self.player.rate = self.rate   // on from the frozen frame
+                if hold.source >= self.sourceDuration - Timing.epsilon {
+                    self.didReachEnd()             // it came after the last frame
+                } else {
+                    self.time = hold.end
+                    self.player.rate = self.rate   // on from the frozen frame
+                }
             } else {
                 self.time = now
             }
@@ -430,6 +435,11 @@ final class PlayerModel: ObservableObject {
     }
 
     private func didReachEnd() {
+        // The footage is over, but a page added after it still has to play.
+        if isPlaying, holdsPassed < map.pauses.count {
+            beginHold(index: holdsPassed, from: map.pauses[holdsPassed].start)
+            return
+        }
         if loops {
             seek(toFrame: 0)   // still playing, so it carries on from there
         } else {

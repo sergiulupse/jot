@@ -67,7 +67,7 @@ enum Renderer {
             minX = min(minX, p.x); maxX = max(maxX, p.x)
             minY = min(minY, p.y); maxY = max(maxY, p.y)
         }
-        // A curved arrow bulges out to its bend dot.
+        // A curved line or arrow bulges out to its bend dot.
         if let bend = mark.bendPoint, mark.control != nil {
             let b = CGPoint(x: bend.x * size.width, y: bend.y * size.height)
             minX = min(minX, b.x); maxX = max(maxX, b.x)
@@ -137,6 +137,13 @@ enum Renderer {
             ctx.setLineWidth(base * 3)
             ctx.setLineCap(.square)
             ctx.addPath(smoothPath(pts))
+            ctx.strokePath()
+
+        case .line:
+            ctx.setLineWidth(base)
+            ctx.move(to: pts[0])
+            let end = pts.last ?? pts[0]
+            if let c = mark.control { ctx.addQuadCurve(to: end, control: point(c, size)) } else { ctx.addLine(to: end) }
             ctx.strokePath()
 
         case .arrow:
@@ -256,7 +263,7 @@ enum Renderer {
             if pts.count == 1 { return hypot(p.x - first.x, p.y - first.y) <= reach }
             return zip(pts, pts.dropFirst()).contains { distance(p, $0, $1) <= reach }
 
-        case .arrow:
+        case .line, .arrow:
             let last = pts.last ?? first
             guard let c = mark.control.map({ point($0, size) }) else {
                 return distance(p, first, last) <= reach

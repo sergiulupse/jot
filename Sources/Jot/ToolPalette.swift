@@ -57,8 +57,8 @@ struct ToolPalette: View {
                 editor.redo()
             }
             .disabled(editor.redoStack.isEmpty)
-            PaletteButton(symbol: "plus.rectangle.on.rectangle", help: "Start a new drawing (N)", isOn: false) {
-                editor.newDrawing()
+            PaletteButton(symbol: "rectangle.badge.plus", help: "Add a blank white page to draw on, here (B)", isOn: false) {
+                editor.insertBlankPage()
             }
             PaletteButton(symbol: "trash", help: "Delete selected drawing (⌫)", isOn: false) {
                 editor.deleteSelectedDrawing()

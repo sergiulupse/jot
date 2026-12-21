@@ -33,13 +33,15 @@ xattr -dr com.apple.quarantine "/Applications/Jot.app"
 
 ## Features
 
-- Pen, highlighter, arrows (straight or curved), boxes, ellipses and text, drawn straight on the video
+- Pen, highlighter, straight lines (click, move, click), arrows (straight or curved), boxes, ellipses and text, drawn straight on the video
 - Every drawing is a bar on the timeline: drag it to move it, drag its ends to change how long it stays
 - Written notes, shown as captions, that can be edited, moved and stretched
 - **Freeze frame**: a note can hold its frame on screen so there is time to read it, then the video carries on. Frozen time is yellow on the timeline
+- **Blank pages** (B): add an empty white page anywhere in the video and draw on it, for as long as you like. Delete the page and the drawings stay, on the video
 - Animate any drawing (K): move, turn or resize it at two moments and it glides between them
 - Track: a drawing follows whatever is under it
 - Frame-by-frame drawing with onion skin
+- Layers: move them up and down to choose what covers what
 - Groups, hide and show, duplicate, copy and paste, snapping, undo
 - Pen pressure from graphics tablets
 - Export the video with everything on it, the current frame as PNG, or the notes as plain text
@@ -54,10 +56,11 @@ xattr -dr com.apple.quarantine "/Applications/Jot.app"
 | ← → | one frame (one second with Shift) |
 | ↑ ↓ | previous / next drawing |
 | V | select, move, rotate, scale |
-| P H A R O T E | pen, highlighter, arrow, box, ellipse, text, eraser |
+| P H I A R O T E | pen, highlighter, line, arrow, box, ellipse, text, eraser |
 | 1 to 9 | colours |
 | K | animate on / off |
 | N | next stroke starts a new drawing |
+| B | add a blank page |
 | F / S / L | frame-by-frame mode / onion skin / loop |
 | [ ] | selected drawing starts / ends at the playhead |
 | Delete | delete selected drawing |
@@ -67,6 +70,7 @@ xattr -dr com.apple.quarantine "/Applications/Jot.app"
 | ⌥⌘C | copy notes as text |
 | ⌘D / Option-drag | duplicate in place / drag off a copy |
 | ⌘G / ⇧⌘G | group / ungroup |
+| ⌘] / ⌘[ | move layer up / down (with ⌥: to top / bottom) |
 | ⌘T | track |
 | ⌘Z | undo |
 

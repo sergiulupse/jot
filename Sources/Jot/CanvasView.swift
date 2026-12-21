@@ -96,6 +96,7 @@ struct AnnotationCanvas: NSViewRepresentable {
     func updateNSView(_ nsView: CanvasNSView, context: Context) {
         nsView.onTextRequest = onTextRequest
         nsView.onTextEdit = onTextEdit
+        nsView.dropLineIfCancelled()
         nsView.needsDisplay = true
         nsView.window?.invalidateCursorRects(for: nsView)
     }
@@ -119,6 +120,9 @@ final class CanvasNSView: NSView {
 
     /// The mark being drawn right now, before it is committed.
     private var live: Mark?
+    /// The line tool: `live` is a line whose first end is clicked down and
+    /// whose other end follows the pointer until the second click.
+    private var lineWaiting = false
     /// Smoothed pointer position, so fast hand jitter does not show.
     private var smoothed: CGPoint?
 
@@ -209,6 +213,12 @@ final class CanvasNSView: NSView {
         ctx.clip(to: rect)
         ctx.translateBy(x: rect.minX, y: rect.minY)
 
+        // A blank page covers the video.
+        if editor.project.blankPage(at: time) != nil {
+            ctx.setFillColor(.white)
+            ctx.fill(CGRect(origin: .zero, size: size))
+        }
+
         // Onion skin: ghosts of the neighbouring animation keys, only while
         // paused in frame mode, red behind and green ahead.
         if editor.frameMode && editor.onionSkin && !player.isPlaying {
@@ -238,7 +248,8 @@ final class CanvasNSView: NSView {
             copy.children = d.children?.map(hidingEditedText)
             return copy
         }
-        Renderer.draw(drawings: tree.filter { $0.isVisible(at: time) }.map(hidingEditedText),
+        let showing = Set(editor.project.drawings(at: time).map(\.id))
+        Renderer.draw(drawings: tree.filter { showing.contains($0.id) }.map(hidingEditedText),
                       at: time, in: ctx, size: size)
         if let live {
             Renderer.draw(mark: live, in: ctx, size: size)
@@ -269,7 +280,7 @@ final class CanvasNSView: NSView {
         guard let editor else { return nil }
         let selected = editor.selection.filter { editor.isShowing($0, at: time) }
         guard !selected.isEmpty else { return nil }
-        // A lone arrow shows its two end points instead of a box.
+        // A lone line or arrow shows its two end points instead of a box.
         if singleArrowTarget(size: size, time: time) != nil { return nil }
         var quad: [CGPoint]
         if selected.count == 1, let only = selected.first {
@@ -414,6 +425,14 @@ final class CanvasNSView: NSView {
             erase(at: p)
         default:
             guard let kind = editor.tool.markKind else { return }
+            // Second click of a line: this is where it ends. (It can still be
+            // dragged into place; letting go finishes it.)
+            if lineWaiting, live != nil {
+                aimLine(at: p, shift: event.modifierFlags.contains(.shift))
+                lineWaiting = false   // the click decides; stray moves no longer count
+                needsDisplay = true
+                return
+            }
             let sample = StrokePoint(x: n.x, y: n.y, p: pressure(event))
             let freehand = kind == .pen || kind == .highlighter
             live = Mark(
@@ -488,11 +507,54 @@ final class CanvasNSView: NSView {
             }
         } else if let a = mark.points.first, let b = mark.points.last,
                   hypot((b.x - a.x) * r.width, (b.y - a.y) * r.height) < 3 {
+            // A click with the line tool sets its start: now it follows the
+            // pointer to the second click. With the box or arrow tool a
+            // click is not a shape.
+            if mark.kind == .line {
+                live = mark
+                lineWaiting = true
+                if !editor.lineStarted { editor.lineStarted = true }
+            }
             needsDisplay = true
-            return   // a click with the box or arrow tool is not a shape
+            return
         }
+        lineWaiting = false
+        if editor.lineStarted { editor.lineStarted = false }
         editor.commit(mark: mark, at: player.time)
         needsDisplay = true
+    }
+
+    // MARK: Line tool
+
+    /// Between the two clicks no button is held, so the line follows plain
+    /// pointer moves. Those only arrive through a tracking area.
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.filter { $0.owner === self }.forEach(removeTrackingArea)
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseMoved, .activeInKeyWindow, .inVisibleRect],
+                                       owner: self, userInfo: nil))
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        guard lineWaiting else { return }
+        aimLine(at: convert(event.locationInWindow, from: nil), shift: event.modifierFlags.contains(.shift))
+        needsDisplay = true
+    }
+
+    /// Puts the loose end of the line at `p` (Shift: 45 degree steps).
+    private func aimLine(at p: CGPoint, shift: Bool) {
+        guard var mark = live, mark.kind == .line else { return }
+        let n = normalised(p)
+        let end = shift ? constrained(from: mark.points[0], to: n, kind: .line) : n
+        mark.points[1] = StrokePoint(x: end.x, y: end.y)
+        live = mark
+    }
+
+    /// Esc, undo or picking another tool gives up an unfinished line.
+    func dropLineIfCancelled() {
+        guard lineWaiting, editor?.lineStarted == false else { return }
+        lineWaiting = false
+        live = nil
     }
 
     // MARK: Select tool
@@ -629,14 +691,14 @@ final class CanvasNSView: NSView {
         marqueeStart = nil
     }
 
-    /// The selection, if it is exactly one arrow layer: its id, the arrow's
+    /// The selection, if it is exactly one line or arrow layer: its id, the mark's
     /// id, both ends on screen, and the layer's full motion.
     private func singleArrowTarget(size: CGSize, time: Double)
         -> (drawingID: UUID, markID: UUID, ends: [CGPoint], bend: CGPoint, affine: CGAffineTransform?)? {
         guard let editor, editor.selection.count == 1, let id = editor.selection.first,
               editor.isShowing(id, at: time),
               let d = editor.drawing(id), !d.isGroup, d.marks.count == 1,
-              let mark = d.marks.first, mark.kind == .arrow, mark.points.count >= 2 else { return nil }
+              let mark = d.marks.first, mark.kind.isStraight, mark.points.count >= 2 else { return nil }
         let affine = editor.screenAffine(of: id, at: time, size: size)
         func onScreen(_ x: Double, _ y: Double) -> CGPoint {
             let p = CGPoint(x: x * size.width, y: y * size.height)
@@ -712,12 +774,12 @@ final class CanvasNSView: NSView {
 
     // MARK: Helpers
 
-    /// Shift: arrows snap to 45 degrees, boxes and ellipses become square.
+    /// Shift: lines and arrows snap to 45 degrees, boxes and ellipses become square.
     private func constrained(from start: StrokePoint, to end: CGPoint, kind: Mark.Kind) -> CGPoint {
         let r = videoRect
         let dx = (end.x - start.x) * r.width
         let dy = (end.y - start.y) * r.height
-        if kind == .arrow {
+        if kind.isStraight {
             let angle = (atan2(dy, dx) / (.pi / 4)).rounded() * (.pi / 4)
             let length = hypot(dx, dy)
             return CGPoint(x: start.x + length * cos(angle) / r.width,

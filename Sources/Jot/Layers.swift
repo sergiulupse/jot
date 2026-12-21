@@ -80,6 +80,36 @@ extension Array where Element == Drawing {
         return false
     }
 
+    /// Moves layers up or down in the stack, each within its own list (a
+    /// layer inside a group stays in that group). Later in the list is drawn
+    /// on top, which is a higher row on the timeline. Several layers keep
+    /// their order among themselves. False when nothing could move.
+    @discardableResult
+    mutating func reorder(_ ids: Set<UUID>, _ move: LayerMove) -> Bool {
+        let before = map(\.id)
+        switch move {
+        case .up:
+            for i in indices.dropLast().reversed()
+            where ids.contains(self[i].id) && !ids.contains(self[i + 1].id) { swapAt(i, i + 1) }
+        case .down:
+            for i in indices.dropFirst()
+            where ids.contains(self[i].id) && !ids.contains(self[i - 1].id) { swapAt(i, i - 1) }
+        case .top:
+            self = filter { !ids.contains($0.id) } + filter { ids.contains($0.id) }
+        case .bottom:
+            self = filter { ids.contains($0.id) } + filter { !ids.contains($0.id) }
+        }
+        var moved = before != map(\.id)
+        for i in indices {
+            guard var kids = self[i].children else { continue }
+            if kids.reorder(ids, move) {
+                self[i].children = kids
+                moved = true
+            }
+        }
+        return moved
+    }
+
     /// The groups that contain `id`, outermost first. Empty for a top-level
     /// layer; nil when the layer does not exist.
     func ancestors(of id: UUID) -> [Drawing]? {
@@ -94,6 +124,11 @@ extension Array where Element == Drawing {
     var flattened: [Drawing] {
         flatMap { [$0] + ($0.children?.flattened ?? []) }
     }
+}
+
+/// One way to change a layer's place in the stack.
+enum LayerMove {
+    case up, down, top, bottom
 }
 
 // MARK: - Editor: layers anywhere in the tree
@@ -158,7 +193,27 @@ extension Editor {
     func isShowing(_ id: UUID, at time: Double) -> Bool {
         guard let d = drawing(id), d.isVisible(at: time),
               let chain = project.drawings.ancestors(of: id) else { return false }
-        return chain.allSatisfy { $0.isVisible(at: time) }
+        let top = chain.first?.id ?? id
+        return chain.allSatisfy { $0.isVisible(at: time) } && project.drawings(at: time).contains { $0.id == top }
+    }
+
+    // MARK: Stacking order
+
+    /// Moves the selected layers up or down the timeline's rows, which is
+    /// also what covers what on the video. `from`: the row that was clicked;
+    /// if it is not part of the selection, it becomes the selection.
+    func moveLayers(_ move: LayerMove, from id: UUID? = nil) {
+        if let id, !selection.contains(id) { selection = [id] }
+        var drawings = project.drawings
+        guard drawings.reorder(selection, move) else { return }   // already there
+        checkpoint()
+        project.drawings = drawings
+    }
+
+    /// Would `moveLayers` change anything? For greying out the controls.
+    func canMoveLayers(_ move: LayerMove, from id: UUID? = nil) -> Bool {
+        var drawings = project.drawings
+        return drawings.reorder(id.map { selection.contains($0) ? selection : [$0] } ?? selection, move)
     }
 
     // MARK: Hide / show
@@ -293,7 +348,11 @@ extension Editor {
     /// Freeze tick on a note: its first frame is inserted, still, for the
     /// note's whole length, then the video plays on.
     func toggleFreeze(noteID: UUID) {
-        guard project.notes.contains(where: { $0.id == noteID }) else { return }
+        guard let note = project.notes.first(where: { $0.id == noteID }), !note.isBlank else { return }
+        if !note.isFreeze, project.blankPage(at: note.start) != nil {
+            alertMessage = "This note is on a blank page, which already stands still. Drag the page's end to give it more time."
+            return
+        }
         checkpoint()
         changeFreeze(noteID: noteID) { p in
             guard let i = p.notes.firstIndex(where: { $0.id == noteID }) else { return }
@@ -379,9 +438,19 @@ extension Editor {
             // Something that starts inside ANOTHER note's freeze belongs to
             // that freeze.
             let elsewhere = !owned && before.pauses.contains { $0.note != noteID && within($0.start, $0.end) }
-            return within(s0, e0) && !elsewhere ? ns + min(max(0, t - s0), ne - ns) : nil
+            guard within(s0, e0), !elsewhere else { return nil }
+            // What fills a blank page to its end keeps filling it.
+            if isEnd, old?.isBlank == true, abs(t - e0) <= Timing.epsilon { return ne }
+            return ns + min(max(0, t - s0), ne - ns)
         }
-        let move = { (t: Double) in carry(t, false, false) ?? after.place(before.anchor(t)) }
+        // A blank page goes IN FRONT of its frame: what begins on that frame
+        // of the video stays with the video, after the page.
+        let page = changed?.isBlank == true ? after.pauses.first { $0.note == noteID } : nil
+        let offPage = { (t: Double) -> Double in
+            guard let page, t >= page.start - Timing.epsilon, t < page.end - Timing.epsilon else { return t }
+            return page.end
+        }
+        let move = { (t: Double) in carry(t, false, false) ?? offPage(after.place(before.anchor(t))) }
         let moveEnd = { (t: Double, owned: Bool) in
             carry(t, true, owned) ?? after.place(before.anchor(t, isEnd: true))
         }
@@ -403,7 +472,7 @@ extension Editor {
         func remap(_ d: Drawing) -> Drawing {
             let o = owner(d)
             let owned = o == noteID || (o == nil && carry(d.start, false, false) != nil)
-            let general = { (t: Double) in after.place(before.anchor(t)) }
+            let general = { (t: Double) in offPage(after.place(before.anchor(t))) }
             var c = d
             if owned {
                 c.start = carry(d.start, false, true) ?? general(d.start)

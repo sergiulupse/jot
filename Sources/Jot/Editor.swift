@@ -45,7 +45,10 @@ final class Editor: ObservableObject {
     @Published private(set) var videoURL: URL?
 
     // MARK: Tool settings
-    @Published var tool: Tool = .pen
+    @Published var tool: Tool = .pen { didSet { lineStarted = false } }
+    /// The line tool has its first click and waits for the second. Setting
+    /// it to false (Esc, undo, another tool) drops the unfinished line.
+    @Published var lineStarted = false
     @Published var color: RGBA = RGBA.palette[0]
     /// Line width as a fraction of video height. 0.006 is ~6px at 1080p.
     @Published var width: Double = 0.006
@@ -172,6 +175,7 @@ final class Editor: ObservableObject {
             try await player.load(url: url)
             videoURL = url
             projectURL = target
+            lineStarted = false
             undoStack = []
             redoStack = []
             selectedDrawingID = nil
@@ -361,6 +365,8 @@ final class Editor: ObservableObject {
     func performUndo() {
         if NSApp.keyWindow?.firstResponder is NSTextView {
             NSApp.sendAction(Selector(("undo:")), to: nil, from: nil)
+        } else if lineStarted {
+            lineStarted = false   // take back the first click
         } else {
             undo()
         }
@@ -377,7 +383,7 @@ final class Editor: ObservableObject {
     // MARK: - Reading drawings
 
     func visibleDrawings(at time: Double) -> [Drawing] {
-        project.drawings.filter { $0.isVisible(at: time) }
+        project.drawings(at: time)
     }
 
     /// The animation keys just before and just after the current frame,
@@ -462,7 +468,9 @@ final class Editor: ObservableObject {
            project.drawings[index].marks.allSatisfy({ freehand.contains($0.kind) }) {
             return index
         }
-        var end = min(start + holdSeconds, player.duration)
+        // On a blank page a drawing stays for the rest of the page.
+        var end = project.blankPage(at: start).map { $0.start + $0.length }
+            ?? min(start + holdSeconds, player.duration)
         if end <= start { end = start + player.frameDuration }
         project.drawings.append(Drawing(start: start, end: end))
         return project.drawings.count - 1
@@ -516,6 +524,10 @@ final class Editor: ObservableObject {
     }
 
     func deleteSelectedDrawing() {
+        if selection.isEmpty, let page = project.notes.first(where: { $0.id == selectedNoteID && $0.isBlank }) {
+            deleteNote(page.id)
+            return
+        }
         guard !selection.isEmpty else { return }
         checkpoint()
         project.drawings.remove(selection)
@@ -973,10 +985,15 @@ final class Editor: ObservableObject {
         checkpoint()
         let start = player.frameStart(player.currentFrame)
         var note = Note(start: start, text: trimmed)
+        // A blank page already stands still, so a note on it needs no freeze
+        // and stays within the page.
+        let page = project.blankPage(at: start)
+        let freeze = freeze && page == nil
         // A plain note cannot outlast the video. A freeze brings its own
         // time, so it always gets its full length, even at the very end.
         note.end = freeze ? start + JotProject.captionHold
-            : max(start + player.frameDuration, min(start + JotProject.captionHold, player.duration))
+            : max(start + player.frameDuration,
+                  min(start + JotProject.captionHold, page.map { $0.start + $0.length } ?? player.duration))
         project.notes.append(note)
         project.notes.sort { $0.start < $1.start }
         selectedNoteID = note.id
@@ -988,17 +1005,69 @@ final class Editor: ObservableObject {
     }
 
 
+    /// Inserts a blank white page to draw on, in front of the frame under the
+    /// playhead; on the last frame, after it. Drag its bar to move it, its
+    /// ends to make it longer or shorter.
+    func insertBlankPage() {
+        guard videoURL != nil, !isExporting else { return }
+        player.pause()
+        checkpoint()
+        let atEnd = player.currentFrame >= player.lastFrame && player.map.pause(at: player.time) == nil
+        let start = atEnd ? player.duration : player.frameStart(player.currentFrame)
+        var page = Note(start: start, end: start + JotProject.captionHold, text: "")
+        page.blank = true
+        let id = page.id
+        project.notes.append(page)
+        changeFreeze(noteID: id) { p in
+            if let i = p.notes.firstIndex(where: { $0.id == id }) { p.notes[i].freeze = true }
+        }
+        project.notes.sort { $0.start < $1.start }
+        selection = []
+        selectedNoteID = id
+        if let page = project.notes.first(where: { $0.id == id }) { player.seek(to: page.start) }
+    }
+
     func deleteNote(_ id: UUID) {
         checkpoint()
+        // What was drawn or written on a blank page outlives it: it lands on
+        // the video, starting where the page stood.
+        var kept: Set<UUID> = []
+        if let page = project.notes.first(where: { $0.id == id }), page.isBlank {
+            func on(_ t: Double) -> Bool {
+                t >= page.start - Timing.epsilon && t < page.start + page.length - Timing.epsilon
+            }
+            kept = Set(project.drawings.filter { on($0.start) }.map(\.id)
+                + project.notes.filter { $0.id != id && on($0.start) }.map(\.id))
+        }
         // Deleting a freeze removes its inserted time too.
-        changeFreeze(noteID: id) { p in p.notes.removeAll { $0.id == id } }
+        changeFreeze(noteID: id) { p in
+            p.notes.removeAll { $0.id == id }
+        }
+        // Near the end of the video there may be no room left where the page
+        // stood. Slide those back so they still show, whole if they can.
+        let length = player.duration
+        func back(_ start: Double, _ end: Double) -> Double {
+            end > length + Timing.epsilon ? player.snap(max(0, start + length - end)) - start : 0
+        }
+        for i in project.drawings.indices where kept.contains(project.drawings[i].id) {
+            let d = project.drawings[i]
+            let shift = back(d.start, d.end)
+            if shift != 0 { project.drawings[i] = d.retimed { min(length, $0 + shift) } }
+        }
+        for i in project.notes.indices where kept.contains(project.notes[i].id) {
+            let n = project.notes[i]
+            guard let end = n.end else { continue }
+            let shift = back(n.start, end)
+            if shift != 0 { (project.notes[i].start, project.notes[i].end) = (n.start + shift, min(length, end + shift)) }
+        }
+        fitGroups()
         if selectedNoteID == id { selectedNoteID = nil }
     }
 
     /// Notes as plain text, ready to paste into a chat, an email or a ticket.
     func notesAsText() -> String {
         let title = videoURL?.lastPathComponent ?? "Video"
-        let rows = project.notes.map { note -> String in
+        let rows = project.writtenNotes.map { note -> String in
             let when = note.end.map { "\(timecode(note.start)) to \(timecode($0))" } ?? timecode(note.start)
             return "[\(when)] \(note.text)"
         }
@@ -1077,6 +1146,10 @@ final class Editor: ObservableObject {
             alertMessage = "Move the playhead onto the selected drawing first, then track."
             return
         }
+        guard project.blankPage(at: start) == nil else {
+            alertMessage = "A blank page has nothing to track. Move the playhead onto the video."
+            return
+        }
         let corners = Renderer.corners(drawing, at: start, size: size)
         guard !corners.isEmpty else { return }
         let xs = corners.map(\.x), ys = corners.map(\.y)
@@ -1088,11 +1161,23 @@ final class Editor: ObservableObject {
         trackTask = Task { @MainActor in
             defer { self.isExporting = false; self.trackTask = nil }
             do {
+                let map = self.player.map
                 let samples = try await Tracker.track(
                     asset: asset, region: region, videoSize: size,
-                    from: start, to: drawing.end,
+                    // The tracker reads the video file, which knows nothing
+                    // of freezes and pages: go there and back in its time.
+                    from: map.source(at: start), to: map.source(at: drawing.end),
                     progress: { self.exportProgress = $0 }
-                )
+                ).flatMap { sample -> [Tracker.Sample] in
+                    // A frozen frame gets a key where its hold begins and one
+                    // where it ends, so the drawing stands still in between.
+                    // Nothing lands before the playhead or past the drawing.
+                    let shown = map.shown(sample.time)
+                    let from = max(shown.lowerBound, start)
+                    let to = min(shown.upperBound, drawing.end)
+                    let times = to - from > Timing.epsilon ? [from, to] : [from]
+                    return times.map { Tracker.Sample(time: $0, shift: sample.shift) }
+                }
                 guard samples.count > 1 else {
                     self.alertMessage = "Jot could not lock on to anything under that drawing. Try a tighter shape around something with clear detail."
                     return

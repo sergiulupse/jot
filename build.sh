@@ -37,7 +37,7 @@ done
 
 APP_NAME="Jot"
 BUNDLE_ID="com.sergiulupse.jot"
-VERSION="0.1.0"
+VERSION="0.2.0"
 OUT="build/${APP_NAME}.app"
 
 # Prefer the real Xcode toolchain over the Command Line Tools.

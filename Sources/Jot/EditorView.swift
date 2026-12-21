@@ -274,8 +274,17 @@ struct EditorView: View {
 
     // MARK: - Transport bar
 
+    /// The full bar, or in a small window a compact one that leaves out what
+    /// can be read elsewhere, so nothing is ever squashed.
     private var transport: some View {
-        HStack(spacing: 14) {
+        ViewThatFits(in: .horizontal) {
+            transportBar(compact: false)
+            transportBar(compact: true)
+        }
+    }
+
+    private func transportBar(compact: Bool) -> some View {
+        HStack(spacing: compact ? 8 : 14) {
             iconButton(player.isPlaying ? "pause.fill" : "play.fill", help: "Play / pause (Space)") {
                 player.togglePlay()
             }
@@ -291,23 +300,33 @@ struct EditorView: View {
             iconButton("backward.frame.fill", help: "Previous frame (←)") { player.step(-1) }
             iconButton("forward.frame.fill", help: "Next frame (→)") { player.step(1) }
             iconButton("repeat", help: "Loop (L)", isOn: player.loops) { player.loops.toggle() }
-            animateButton
+            iconButton("rectangle.badge.plus", help: "Add a blank white page to draw on, here (B)") {
+                editor.insertBlankPage()
+            }
+            animateButton(compact: compact)
+            // Right under the layer rows: one step up or down the stack.
+            HStack(spacing: 2) {
+                moveButton("arrow.up", "Move layer up (⌘])", .up)
+                moveButton("arrow.down", "Move layer down (⌘[)", .down)
+            }
             iconButton(player.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill", help: "Mute") {
                 player.isMuted.toggle()
             }
 
-            Spacer()
+            Spacer(minLength: 0)
 
-            Text("\(timecode(player.frameStart(player.currentFrame))) / \(timecode(player.duration))")
+            Text(timecode(player.frameStart(player.currentFrame)) + (compact ? "" : " / \(timecode(player.duration))"))
                 .font(.system(size: 12, design: .monospaced))
                 .foregroundStyle(Theme.text)
-            Text("f \(player.currentFrame)  ·  \(String(format: "%g", (player.fps * 100).rounded() / 100)) fps")
-                .font(.system(size: 11, design: .monospaced))
-                .foregroundStyle(Theme.secondary)
+            if !compact {
+                Text("f \(player.currentFrame)  ·  \(String(format: "%g", (player.fps * 100).rounded() / 100)) fps")
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(Theme.secondary)
+            }
 
-            Spacer()
+            Spacer(minLength: 0)
 
-            saveStatus
+            saveStatus(compact: compact)
 
             // Hold length for the next drawing, in the current mode.
             if editor.frameMode {
@@ -330,7 +349,9 @@ struct EditorView: View {
                 Label("Frames", systemImage: "square.stack.3d.down.right")
             }
             .toggleStyle(.button)
+            .labelStyle(BarLabel(iconOnly: compact))
             .help("Frame-by-frame drawing (F)")
+            .accessibilityLabel("Frames")
 
             Button {
                 editor.presentExportVideo()
@@ -338,16 +359,19 @@ struct EditorView: View {
                 Label("Export", systemImage: "square.and.arrow.up")
             }
             .buttonStyle(.borderedProminent)
+            .labelStyle(BarLabel(iconOnly: compact))
             .tint(Theme.accent.opacity(0.85))
             .foregroundStyle(.black)
             .help("Export video with annotations (⌘E)")
+            .accessibilityLabel("Export")
         }
+        .lineLimit(1)
         .padding(.horizontal, 6)
     }
 
     /// The red record button. Off: grey outline. On: solid red, and the
     /// video gets a red frame so you never forget it is recording keys.
-    private var animateButton: some View {
+    private func animateButton(compact: Bool) -> some View {
         Button {
             editor.animateMode.toggle()
         } label: {
@@ -356,8 +380,9 @@ struct EditorView: View {
                     .fill(editor.animateMode ? Color.red : Color.clear)
                     .overlay(Circle().stroke(editor.animateMode ? Color.red : Theme.secondary, lineWidth: 1.5))
                     .frame(width: 10, height: 10)
-                Text("Animate")
-                    .font(.system(size: 11, weight: .semibold))
+                if !compact {
+                    Text("Animate").font(.system(size: 11, weight: .semibold))
+                }
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
@@ -371,7 +396,7 @@ struct EditorView: View {
     }
 
     /// "Saved 14:32" or "Unsaved changes". Click to show the project file.
-    private var saveStatus: some View {
+    private func saveStatus(compact: Bool) -> some View {
         let label: String
         if editor.hasUnsavedChanges {
             label = "Unsaved changes"
@@ -391,12 +416,22 @@ struct EditorView: View {
                 Circle()
                     .fill(editor.hasUnsavedChanges ? Theme.frameKey : Color.green.opacity(0.8))
                     .frame(width: 6, height: 6)
-                Text(label).font(.system(size: 11))
+                if !compact {
+                    // Always as wide as its longest text, so the bar holds
+                    // still while you work.
+                    Text("Unsaved changes").hidden()
+                        .overlay(alignment: .leading) { Text(label) }
+                        .font(.system(size: 11))
+                }
             }
+            .frame(minHeight: 16)
+            .contentShape(Rectangle())
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(label)
             .foregroundStyle(Theme.secondary)
         }
         .buttonStyle(.plain)
-        .help(editor.projectURL.map { "Project file: \($0.path)\nClick to show it in Finder. ⌘S saves, ⇧⌘S saves elsewhere." } ?? "")
+        .help(label + "\n" + (editor.projectURL.map { "Project file: \($0.path)\nClick to show it in Finder. ⌘S saves, ⇧⌘S saves elsewhere." } ?? ""))
     }
 
     private func rateLabel(_ rate: Float) -> String {
@@ -414,6 +449,14 @@ struct EditorView: View {
         .buttonStyle(.plain)
         .help(help)
         .accessibilityLabel(help)
+    }
+
+    /// Greyed out when nothing is selected or it is already at that end.
+    private func moveButton(_ symbol: String, _ help: String, _ move: LayerMove) -> some View {
+        let possible = editor.canMoveLayers(move)
+        return iconButton(symbol, help: help) { editor.moveLayers(move) }
+            .disabled(!possible)
+            .opacity(possible ? 1 : 0.35)
     }
 
     // MARK: - Export overlay
@@ -489,6 +532,7 @@ struct EditorView: View {
         case 126: editor.jumpToDrawing(forward: false); return true                    // ↑
         case 125: editor.jumpToDrawing(forward: true); return true                     // ↓
         case 51, 117: editor.deleteSelectedDrawing(); return true                      // ⌫ ⌦
+        case 53 where editor.lineStarted: editor.lineStarted = false; return true      // esc: drop the line
         case 53: editor.selectedDrawingID = nil; editor.selectedNoteID = nil; return true  // esc
         default: break
         }
@@ -504,6 +548,7 @@ struct EditorView: View {
         }
         switch character {
         case "n": editor.newDrawing()
+        case "b": editor.insertBlankPage()
         case "f": editor.frameMode.toggle()
         case "s": editor.onionSkin.toggle()
         case "l": player.loops.toggle()
@@ -519,5 +564,16 @@ struct EditorView: View {
         if mods.contains(.shift) { return max(1, Int(player.fps.rounded())) }
         if mods.contains(.option) { return editor.holdFrames }
         return 1
+    }
+}
+
+/// Icon and words, or just the icon when the bar is short of room.
+private struct BarLabel: LabelStyle {
+    let iconOnly: Bool
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(spacing: 5) {
+            configuration.icon
+            if !iconOnly { configuration.title }
+        }
     }
 }

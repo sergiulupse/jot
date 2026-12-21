@@ -118,7 +118,23 @@ struct TimelineView: View {
                     .foregroundStyle(Theme.note)
                     .padding(.leading, 6)
                     .frame(width: gutter, alignment: .leading)
-                    notesTrack(width: track)
+                    notesTrack(editor.project.writtenNotes, width: track)
+                }
+                // Blank pages get a row of their own once there is one.
+                if hasPages {
+                    HStack(spacing: 0) {
+                        Group {
+                            if namesFolded {
+                                Image(systemName: "doc").font(.system(size: 9))
+                            } else {
+                                Text("Blank").font(.system(size: 10, weight: .medium))
+                            }
+                        }
+                        .foregroundStyle(Theme.text)
+                        .padding(.leading, 6)
+                        .frame(width: gutter, alignment: .leading)
+                        notesTrack(editor.project.notes.filter(\.isBlank), width: track)
+                    }
                 }
                 ScrollViewReader { proxy in
                     ScrollView(.vertical) {
@@ -176,8 +192,10 @@ struct TimelineView: View {
                 }
             }
         }
-        .frame(height: 18 + 5 + 14 + 5 + rowsHeight)
+        .frame(height: 18 + 5 + 14 + 5 + (hasPages ? 14 + 5 : 0) + rowsHeight)
     }
+
+    private var hasPages: Bool { editor.project.notes.contains(where: \.isBlank) }
 
     // MARK: Geometry
 
@@ -218,6 +236,7 @@ struct TimelineView: View {
             } label: {
                 // Folded, the Snap switch shrinks to its first letter.
                 Text(namesFolded ? "S" : "Snap")
+                    .fixedSize()
                     .font(.system(size: 10, weight: .semibold))
                     .padding(.horizontal, namesFolded ? 4 : 7)
                     .padding(.vertical, 2)
@@ -311,6 +330,7 @@ struct TimelineView: View {
         let label: String = switch kinds.first {
         case .pen?: "Pen"
         case .highlighter?: "Highlighter"
+        case .line?: "Line"
         case .arrow?: "Arrow"
         case .rectangle?: "Box"
         case .ellipse?: "Ellipse"
@@ -403,10 +423,10 @@ struct TimelineView: View {
 
     // MARK: Notes track
 
-    private func notesTrack(width: CGFloat) -> some View {
+    private func notesTrack(_ notes: [Note], width: CGFloat) -> some View {
         ZStack(alignment: .leading) {
             RoundedRectangle(cornerRadius: 7).fill(Theme.note.opacity(0.05))
-            ForEach(editor.project.notes) { note in
+            ForEach(notes) { note in
                 noteBar(note, width: width)
             }
         }
@@ -424,14 +444,15 @@ struct TimelineView: View {
             // drawn as a frosted pill with a snowflake in the middle,
             // so it reads as "frozen" at a glance.
             Capsule()
-                .fill(note.isFreeze
+                .fill(note.isBlank ? Color.white.opacity(selected ? 1 : 0.8) : note.isFreeze
                       ? Color(red: 0.16, green: 0.45, blue: 0.62).opacity(selected ? 1 : 0.85)
                       : Theme.note.opacity(selected ? 0.85 : 0.45))
                 .overlay(Capsule().stroke(
-                    Color.white.opacity(selected ? 0.9 : (note.isFreeze ? 0.55 : 0)),
+                    note.isBlank ? Theme.accent.opacity(selected ? 1 : 0)
+                        : Color.white.opacity(selected ? 0.9 : (note.isFreeze ? 0.55 : 0)),
                     lineWidth: note.isFreeze && !selected ? 1 : 1.2))
                 .overlay {
-                    if note.isFreeze {
+                    if note.isFreeze && !note.isBlank {
                         Image(systemName: "snowflake")
                             .font(.system(size: 9, weight: .bold))
                             .foregroundStyle(.white)
@@ -441,11 +462,15 @@ struct TimelineView: View {
                 .contentShape(Rectangle())
                 .gesture(noteMove(note, width: width))
                 .contextMenu {
-                    Button(note.isFreeze ? "Turn Freeze Off" : "Freeze Frame for This Note") {
-                        editor.toggleFreeze(noteID: note.id)
+                    if note.isBlank {
+                        Button("Delete Blank Page (Drawings Stay)", role: .destructive) { editor.deleteNote(note.id) }
+                    } else {
+                        Button(note.isFreeze ? "Turn Freeze Off" : "Freeze Frame for This Note") {
+                            editor.toggleFreeze(noteID: note.id)
+                        }
+                        Button("Edit Text") { editor.noteToEdit = note.id }
+                        Button("Delete Note", role: .destructive) { editor.deleteNote(note.id) }
                     }
-                    Button("Edit Text") { editor.noteToEdit = note.id }
-                    Button("Delete Note", role: .destructive) { editor.deleteNote(note.id) }
                 }
             HStack(spacing: 0) {
                 edgeHandle(selected: selected).gesture(noteTrim(note, leading: true, width: width))
@@ -455,7 +480,7 @@ struct TimelineView: View {
         }
         .frame(width: barWidth, height: 12)
         .offset(x: start)
-        .help(note.text)
+        .help(note.isBlank ? "Blank page: drag to move, drag the ends to change its length, ⌫ to delete (its drawings stay)" : note.text)
     }
 
     /// Takes one undo step for a whole note drag, and remembers where it was.
@@ -485,10 +510,11 @@ struct TimelineView: View {
             .onEnded { _ in
                 if dragOrigin == nil {
                     editor.selectedNoteID = note.id
+                    if note.isBlank { editor.selection = [] }   // so ⌫ means the page
                     player.pause()
                     player.seek(to: note.start)
                     // A double-click opens the note's words for editing.
-                    if (NSApp.currentEvent?.clickCount ?? 1) >= 2 { editor.noteToEdit = note.id }
+                    if (NSApp.currentEvent?.clickCount ?? 1) >= 2, !note.isBlank { editor.noteToEdit = note.id }
                 }
                 endDrag()
             }
@@ -646,6 +672,15 @@ struct TimelineView: View {
                 editor.clearMotion()
             }
         }
+        Button("Move Up") { editor.moveLayers(.up, from: drawing.id) }
+            .disabled(!editor.canMoveLayers(.up, from: drawing.id))
+        Button("Move Down") { editor.moveLayers(.down, from: drawing.id) }
+            .disabled(!editor.canMoveLayers(.down, from: drawing.id))
+        Button("Move to Top") { editor.moveLayers(.top, from: drawing.id) }
+            .disabled(!editor.canMoveLayers(.top, from: drawing.id))
+        Button("Move to Bottom") { editor.moveLayers(.bottom, from: drawing.id) }
+            .disabled(!editor.canMoveLayers(.bottom, from: drawing.id))
+        Divider()
         Button(drawing.hidden ? "Show Layer" : "Hide Layer") {
             editor.toggleHidden(drawing.id)
         }
